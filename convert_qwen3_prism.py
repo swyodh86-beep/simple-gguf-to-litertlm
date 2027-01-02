@@ -83,11 +83,25 @@ def main() -> None:
     ap.add_argument("--quant", choices=["int4", "int8"], default="int4")
     ap.add_argument("--kv", type=int, default=4096)
     ap.add_argument("--skip-export", action="store_true", help="stop after HF repack")
+    ap.add_argument("--export-only", action="store_true",
+                    help="reuse existing prism_work/hf, skip download/unpack/repack")
     args = ap.parse_args()
 
     args.work.mkdir(parents=True, exist_ok=True)
-    # Clear stale export temp dirs from earlier runs; they eat disk/RAM.
+    hf_dir = args.work / "hf"
     out = args.work / "litertlm"
+    if args.export_only:
+        if not (hf_dir / "config.json").exists():
+            raise SystemExit(f"--export-only but no HF model at {hf_dir}")
+        if out.exists():
+            for tmp in out.glob("tmp*"):
+                shutil.rmtree(tmp, ignore_errors=True)
+        print(f"[resume] reusing {hf_dir}, export only", flush=True)
+        with Heartbeat("litert-torch export (resume)"):
+            export_hf(hf_dir, out, args.quant, args.kv)
+        print(f"Done. Artifacts in {out}")
+        return
+    # Clear stale export temp dirs from earlier runs; they eat disk/RAM.
     if out.exists():
         for tmp in out.glob("tmp*"):
             shutil.rmtree(tmp, ignore_errors=True)
@@ -105,7 +119,6 @@ def main() -> None:
         if cfg.pop("quantization_config", None) is not None:
             cfg_path.write_text(json.dumps(cfg, indent=2))
             print("Stripped MLX quantization_config from config.json")
-    hf_dir = args.work / "hf"
     with Heartbeat("repack to HF Qwen3 layout"):
         result = repack_qwen3(unpacked, meta, hf_dir, layers=36, tied_embeddings=True)
     print(json.dumps(result))
