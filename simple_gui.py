@@ -1,6 +1,6 @@
 """
 Simple Man GUI for converting Gemma 4 E2B .gguf -> .litertlm (for Handy AI & Edge Gallery).
-Zero extra GUI dependencies — uses Python's built-in tkinter.
+Uses Python's built-in tkinter, with optional drag-and-drop via tkinterdnd2.
 """
 
 from __future__ import annotations
@@ -15,17 +15,26 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:  # Drag-and-drop is an enhancement; Browse still works without it.
+    DND_FILES = None  # type: ignore[assignment]
+    TkinterDnD = None  # type: ignore[assignment]
+
 from converter_core import (
     ConversionCancelled,
     ConversionConfig,
     HfGgufFile,
     check_environment,
     convert_to_litertlm,
-    find_matching_mmproj,
     format_bytes,
+    inspect_gguf,
     list_hf_gguf_files,
+    parse_drop_paths,
     suggest_output_path,
 )
+
+_TkBase = TkinterDnD.Tk if TkinterDnD is not None else tk.Tk
 
 BG = "#111317"
 SURFACE = "#1B1F27"
@@ -39,12 +48,12 @@ WARN = "#FBBF24"
 ERROR = "#F87171"
 
 
-class SimpleConverterApp(tk.Tk):
+class SimpleConverterApp(_TkBase):  # type: ignore[valid-type,misc]
     def __init__(self) -> None:
         super().__init__()
         self.title("Simple GGUF -> LiteRT-LM Converter (Handy AI)")
-        self.geometry("760x720")
-        self.minsize(680, 620)
+        self.geometry("760x790")
+        self.minsize(680, 680)
         self.configure(bg=BG)
 
         self.log_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -178,6 +187,29 @@ class SimpleConverterApp(tk.Tk):
             fg=ACCENT,
             bg=SURFACE,
         ).pack(anchor="w", pady=(0, 6))
+
+        drop_text = (
+            "DROP .GGUF HERE — settings auto-fill"
+            if DND_FILES is not None
+            else "Drag-and-drop unavailable — install tkinterdnd2 or use Browse below"
+        )
+        self.drop_zone = tk.Label(
+            main_card,
+            text=drop_text,
+            font=("Segoe UI", 11, "bold"),
+            fg=ACCENT,
+            bg=SURFACE_ALT,
+            padx=16,
+            pady=18,
+            highlightbackground=ACCENT,
+            highlightthickness=1,
+        )
+        self.drop_zone.pack(fill=tk.X, pady=(0, 10))
+        if DND_FILES is not None:
+            self.drop_zone.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+            self.drop_zone.dnd_bind("<<Drop>>", self._on_drop)  # type: ignore[attr-defined]
+            self.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+            self.dnd_bind("<<Drop>>", self._on_drop)  # type: ignore[attr-defined]
 
         self._add_file_row(
             main_card,
@@ -339,31 +371,58 @@ class SimpleConverterApp(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_drop(self, event) -> None:
+        paths = [p for p in parse_drop_paths(event.data) if p.suffix.lower() == ".gguf"]
+        if not paths:
+            messagebox.showwarning("Drop a .gguf file", "That drop did not contain a .gguf model file.")
+            return
+        # Apply mmproj files last so a text+vision pair dropped together ends
+        # with the vision-aware output filename.
+        for path in sorted(paths, key=lambda p: "mmproj" in p.name.lower()):
+            self._apply_local_path(path)
+
+    def _apply_local_path(self, path: Path) -> None:
+        if not path.is_file():
+            messagebox.showerror("File not found", f"Could not find:\n{path}")
+            return
+        info = inspect_gguf(path)
+        self._append_log(f"Auto-detected: {info.summary()}")
+        self._append_log(info.message)
+
+        if info.is_mmproj:
+            self.vision_var.set(str(path))
+            if self.input_var.get().strip():
+                self.output_var.set(str(suggest_output_path(self.input_var.get().strip(), with_vision=True)))
+            self.status_var.set("Vision mmproj paired — ready when the text model is selected.")
+            return
+
+        self.input_var.set(str(path))
+        if info.matching_mmproj is not None:
+            self.vision_var.set(str(info.matching_mmproj))
+        elif not self.vision_var.get().strip():
+            self.vision_var.set("")
+        if info.suggested_output is not None:
+            self.output_var.set(str(info.suggested_output))
+        self.cleanup_var.set(True)
+        self.status_var.set(info.message)
+        if info.compatibility == "unsupported":
+            messagebox.showwarning("Probably unsupported model", info.message)
+
     def _browse_input(self) -> None:
         path = filedialog.askopenfilename(
             title="Select Gemma 4 E2B .gguf file",
             filetypes=[("GGUF model files", "*.gguf"), ("All files", "*.*")],
         )
-        if not path:
-            return
-        self.input_var.set(path)
-        if not self.vision_var.get().strip():
-            auto_mm = find_matching_mmproj(Path(path))
-            if auto_mm is not None:
-                self.vision_var.set(str(auto_mm))
-                self._append_log(f"Auto-paired matching vision file: {auto_mm.name}")
-        self.output_var.set(str(suggest_output_path(path, with_vision=bool(self.vision_var.get().strip()))))
+        if path:
+            self._apply_local_path(Path(path))
 
     def _browse_vision(self) -> None:
         path = filedialog.askopenfilename(
             title="Select optional Gemma 4 mmproj .gguf file",
             filetypes=[("GGUF vision files", "*.gguf"), ("All files", "*.*")],
         )
-        if not path:
-            return
-        self.vision_var.set(path)
-        if self.input_var.get().strip():
-            self.output_var.set(str(suggest_output_path(self.input_var.get().strip(), with_vision=True)))
+        if path:
+            self._apply_local_path(Path(path))
 
     def _clear_vision(self) -> None:
         self.vision_var.set("")
