@@ -13,11 +13,11 @@ if [ ! -x ".venv/bin/python" ]; then
   "$PY_BIN" -m venv .venv
 fi
 
-if [ ! -f ".venv/.deps_installed" ]; then
+if [ ! -f ".venv/.deps_installed_v2" ]; then
   echo "Installing lightweight GGUF tools (one-time)..."
   .venv/bin/python -m pip install --upgrade pip >/dev/null
   .venv/bin/python -m pip install -r requirements.txt
-  touch .venv/.deps_installed
+  touch .venv/.deps_installed_v2
 fi
 
 exec .venv/bin/python simple_gui.py
