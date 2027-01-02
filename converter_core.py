@@ -95,6 +95,39 @@ class ConversionCancelled(RuntimeError):
     """Raised when the user cancels a conversion mid-flight."""
 
 
+@dataclass
+class ModelInspection:
+    """Settings inferred from a local GGUF file for drag-and-drop auto-fill."""
+
+    path: Path
+    size_bytes: int
+    is_mmproj: bool
+    quantization: str | None = None
+    architecture: str | None = None
+    model_name: str | None = None
+    block_count: int | None = None
+    context_length: int | None = None
+    tensor_count: int | None = None
+    matching_mmproj: Path | None = None
+    suggested_output: Path | None = None
+    compatibility: str = "unknown"  # likely | unknown | unsupported | vision-companion
+    message: str = ""
+
+    def summary(self) -> str:
+        bits = [self.path.name, format_bytes(self.size_bytes)]
+        if self.quantization:
+            bits.append(self.quantization)
+        if self.architecture:
+            bits.append(self.architecture)
+        if self.block_count is not None:
+            bits.append(f"{self.block_count} layers")
+        if self.context_length is not None:
+            bits.append(f"{self.context_length:,} context")
+        if self.matching_mmproj is not None:
+            bits.append(f"vision: {self.matching_mmproj.name}")
+        return " · ".join(bits)
+
+
 def format_bytes(num_bytes: int) -> str:
     if num_bytes < 0:
         return "unknown size"
@@ -297,6 +330,127 @@ def suggest_output_path(input_source: str, with_vision: bool) -> Path:
     suffix = "-vision.litertlm" if with_vision else ".litertlm"
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-") or "gemma4-converted"
     return parent / f"{safe_stem}{suffix}"
+
+
+_QUANT_RE = re.compile(
+    r"(?<![A-Za-z0-9])((?:IQ|Q)\d+(?:_[A-Z0-9]+)*|BF16|F16|F32)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def infer_quantization(filename: str) -> str | None:
+    """Infer a GGUF quantization label such as Q4_K_M from a filename."""
+    match = _QUANT_RE.search(filename)
+    return match.group(1).upper() if match else None
+
+
+def parse_drop_paths(data: str) -> list[Path]:
+    """Parse Tk drag-and-drop payloads, including brace-quoted Windows paths."""
+    paths: list[Path] = []
+    rest = data.strip()
+    while rest:
+        if rest.startswith("{"):
+            end = rest.find("}")
+            if end == -1:
+                break
+            paths.append(Path(rest[1:end]))
+            rest = rest[end + 1 :].strip()
+        else:
+            parts = rest.split(maxsplit=1)
+            paths.append(Path(parts[0]))
+            rest = parts[1].strip() if len(parts) > 1 else ""
+    return paths
+
+
+def _metadata_scalar(fields: dict[str, Any], key: str) -> Any:
+    field = fields.get(key)
+    if field is None:
+        return None
+    try:
+        return _field_value(field)
+    except Exception:
+        return None
+
+
+def inspect_gguf(path: Path) -> ModelInspection:
+    """
+    Inspect a local GGUF header/filename and infer converter settings.
+
+    This intentionally reads metadata only; model weights are not loaded. If the
+    optional gguf reader cannot parse the file, filename-based inference still
+    lets the GUI auto-fill the model, mmproj pairing, and output path.
+    """
+    path = Path(path).expanduser()
+    is_mmproj = "mmproj" in path.name.lower()
+    inspection = ModelInspection(
+        path=path,
+        size_bytes=path.stat().st_size if path.is_file() else 0,
+        is_mmproj=is_mmproj,
+        quantization=infer_quantization(path.name),
+    )
+
+    fields: dict[str, Any] = {}
+    try:
+        from gguf import GGUFReader
+
+        reader = GGUFReader(str(path), "r")
+        fields = dict(getattr(reader, "fields", {}) or {})
+        tensors = getattr(reader, "tensors", None)
+        inspection.tensor_count = len(tensors) if tensors is not None else None
+    except Exception:
+        fields = {}
+
+    architecture = _metadata_scalar(fields, "general.architecture")
+    if isinstance(architecture, bytes):
+        architecture = architecture.decode("utf-8", errors="ignore")
+    inspection.architecture = str(architecture) if architecture else None
+
+    model_name = _metadata_scalar(fields, "general.name")
+    if isinstance(model_name, bytes):
+        model_name = model_name.decode("utf-8", errors="ignore")
+    inspection.model_name = str(model_name) if model_name else None
+
+    arch = inspection.architecture or ""
+    for key in (f"{arch}.block_count", "gemma4.block_count", "gemma.block_count"):
+        value = _metadata_scalar(fields, key)
+        if isinstance(value, (int, float)):
+            inspection.block_count = int(value)
+            break
+    for key in (f"{arch}.context_length", "gemma4.context_length", "gemma.context_length"):
+        value = _metadata_scalar(fields, key)
+        if isinstance(value, (int, float)):
+            inspection.context_length = int(value)
+            break
+
+    if is_mmproj:
+        inspection.compatibility = "vision-companion"
+        inspection.message = "Vision mmproj detected — pair it with a Gemma 4 E2B text model."
+        return inspection
+
+    inspection.matching_mmproj = find_matching_mmproj(path)
+    inspection.suggested_output = suggest_output_path(
+        str(path), with_vision=inspection.matching_mmproj is not None
+    )
+
+    filename_hint = path.name.lower().replace("_", "-")
+    looks_like_e2b = "gemma-4-e2b" in filename_hint or "gemma4-e2b" in filename_hint
+    arch_hint = (inspection.architecture or "").lower()
+    if looks_like_e2b or (inspection.block_count == 35 and "gemma" in arch_hint):
+        inspection.compatibility = "likely"
+        inspection.message = "Looks like Gemma 4 E2B — settings auto-filled."
+    elif arch_hint == "qwen3":
+        inspection.compatibility = "likely"
+        inspection.message = "Qwen3 architecture — supported by the Qwen3 backend; settings auto-filled."
+    elif arch_hint and "gemma" not in arch_hint:
+        inspection.compatibility = "unsupported"
+        inspection.message = (
+            f"Architecture '{inspection.architecture}' is not Gemma 4 E2B; "
+            "this converter will probably reject it."
+        )
+    else:
+        inspection.compatibility = "unknown"
+        inspection.message = "Settings auto-filled; Gemma 4 E2B compatibility could not be confirmed from the header."
+    return inspection
 
 
 def check_environment(project_root: Path | None = None) -> dict[str, Any]:
@@ -714,6 +868,179 @@ def repack_gemma4_vision(
         encoding="utf-8",
     )
     on_log(f"Added {len(vision_tensors)} Gemma 4 vision tensors (with OIHW -> HW_C fix).")
+
+
+# Qwen3-4B (Prism Roleplay 2 Mini base) geometry, for header validation.
+PRISM_CONFIG = {
+    "layers": 36,
+    "hidden": 2560,
+    "vocab": 151936,
+    "q_heads": 32,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "intermediate": 9728,
+    "tie_word_embeddings": True,
+}
+
+
+def build_qwen3_tensor_map(layers: int, tied_embeddings: bool = True) -> list[tuple[str, str]]:
+    """Ordered (gguf_name, hf_name) pairs for a Qwen3 text model."""
+    pairs: list[tuple[str, str]] = [
+        ("token_embd.weight", "model.embed_tokens.weight"),
+        ("output_norm.weight", "model.norm.weight"),
+    ]
+    if not tied_embeddings:
+        pairs.append(("output.weight", "lm_head.weight"))
+    for layer in range(layers):
+        src = f"blk.{layer}"
+        dst = f"model.layers.{layer}"
+        pairs.extend(
+            [
+                (f"{src}.attn_norm.weight", f"{dst}.input_layernorm.weight"),
+                (f"{src}.attn_q.weight", f"{dst}.self_attn.q_proj.weight"),
+                (f"{src}.attn_k.weight", f"{dst}.self_attn.k_proj.weight"),
+                (f"{src}.attn_v.weight", f"{dst}.self_attn.v_proj.weight"),
+                (f"{src}.attn_output.weight", f"{dst}.self_attn.o_proj.weight"),
+                (f"{src}.attn_q_norm.weight", f"{dst}.self_attn.q_norm.weight"),
+                (f"{src}.attn_k_norm.weight", f"{dst}.self_attn.k_norm.weight"),
+                (f"{src}.ffn_norm.weight", f"{dst}.post_attention_layernorm.weight"),
+                (f"{src}.ffn_gate.weight", f"{dst}.mlp.gate_proj.weight"),
+                (f"{src}.ffn_up.weight", f"{dst}.mlp.up_proj.weight"),
+                (f"{src}.ffn_down.weight", f"{dst}.mlp.down_proj.weight"),
+            ]
+        )
+    return pairs
+
+
+def expected_shapes(cfg: dict = PRISM_CONFIG) -> dict[str, tuple[int, ...]]:
+    """Expected GGUF tensor shapes. GGUF stores dims reversed vs HF;
+    llama.cpp GGUF shapes read as (out_features, in_features) here because
+    gguf-py reports numpy shape after dequantize in HF orientation."""
+    h, v = cfg["hidden"], cfg["vocab"]
+    q = cfg["q_heads"] * cfg["head_dim"]
+    kv = cfg["kv_heads"] * cfg["head_dim"]
+    inter = cfg["intermediate"]
+    shapes: dict[str, tuple[int, ...]] = {
+        "token_embd.weight": (v, h),
+        "output_norm.weight": (h,),
+    }
+    if not cfg["tie_word_embeddings"]:
+        shapes["output.weight"] = (v, h)
+    for layer in range(cfg["layers"]):
+        src = f"blk.{layer}"
+        shapes.update(
+            {
+                f"{src}.attn_norm.weight": (h,),
+                f"{src}.attn_q.weight": (q, h),
+                f"{src}.attn_k.weight": (kv, h),
+                f"{src}.attn_v.weight": (kv, h),
+                f"{src}.attn_output.weight": (h, q),
+                f"{src}.attn_q_norm.weight": (cfg["head_dim"],),
+                f"{src}.attn_k_norm.weight": (cfg["head_dim"],),
+                f"{src}.ffn_norm.weight": (h,),
+                f"{src}.ffn_gate.weight": (inter, h),
+                f"{src}.ffn_up.weight": (inter, h),
+                f"{src}.ffn_down.weight": (h, inter),
+            }
+        )
+    return shapes
+
+
+def validate_header(tensor_shapes: dict[str, tuple[int, ...]], cfg: dict = PRISM_CONFIG) -> dict:
+    """Compare a GGUF header's tensor names/shapes against expectations.
+    Returns matched/missing/unexpected/shape_mismatches — no weights read."""
+    expected = expected_shapes(cfg)
+    matched, missing, mismatched = [], [], []
+    for name, shape in expected.items():
+        if name not in tensor_shapes:
+            missing.append(name)
+        elif tuple(tensor_shapes[name]) != shape:
+            mismatched.append((name, tuple(tensor_shapes[name]), shape))
+        else:
+            matched.append(name)
+    unexpected = sorted(set(tensor_shapes) - set(expected))
+    return {
+        "matched": len(matched),
+        "expected": len(expected),
+        "missing": missing,
+        "unexpected": unexpected,
+        "shape_mismatches": mismatched,
+        "ok": not missing and not mismatched,
+    }
+
+
+def repack_qwen3(
+    source_dir: Path,
+    metadata_dir: Path,
+    output_dir: Path,
+    layers: int = 36,
+    tied_embeddings: bool = True,
+    shard_size_gb: float = 2.0,
+    on_log: Callable[[str], None] = print,
+) -> dict:
+    """Repack dequantized GGUF safetensors (source_dir, GGUF names) into
+    HF Qwen3 layout (output_dir), copying tokenizer/config from metadata_dir.
+    Strict: every expected tensor must be present, unlike the Gemma path's
+    skip-missing behavior — a silent partial repack is a broken model."""
+    import numpy as np
+    from safetensors import safe_open
+    from safetensors.numpy import save_file
+
+    source_index = json.loads((source_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    weight_map: dict[str, str] = source_index["weight_map"]
+
+    pairs = build_qwen3_tensor_map(layers, tied_embeddings)
+    missing = [src for src, _ in pairs if src not in weight_map]
+    if missing:
+        raise RuntimeError(f"Missing {len(missing)} Qwen3 tensors, first: {missing[:5]}")
+
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True)
+    for path in metadata_dir.iterdir():
+        if path.is_file():
+            shutil.copy2(path, output_dir / path.name)
+
+    pending: dict[str, Any] = {}
+    shard_paths: list[Path] = []
+    tensor_to_shard: dict[str, str] = {}
+    current_size = 0
+    max_shard = int(shard_size_gb * 1024**3)
+
+    def flush() -> None:
+        nonlocal pending, current_size
+        if not pending:
+            return
+        name = f"model-{len(shard_paths) + 1:05d}-of-PENDING.safetensors"
+        save_file(pending, output_dir / name, metadata={"format": "pt"})
+        shard_paths.append(output_dir / name)
+        for key in pending:
+            tensor_to_shard[key] = name
+        pending, current_size = {}, 0
+
+    for src, dst in pairs:
+        with safe_open(source_dir / weight_map[src], framework="numpy") as f:
+            tensor = np.ascontiguousarray(f.get_tensor(src))
+        pending[dst] = tensor
+        current_size += tensor.nbytes
+        if current_size >= max_shard:
+            flush()
+    flush()
+
+    rename: dict[str, str] = {}
+    for idx, old in enumerate(shard_paths, start=1):
+        new_name = f"model-{idx:05d}-of-{len(shard_paths):05d}.safetensors"
+        old.rename(output_dir / new_name)
+        rename[old.name] = new_name
+    index = {
+        "metadata": {"total_size": sum((output_dir / n).stat().st_size for n in rename.values())},
+        "weight_map": {k: rename[v] for k, v in sorted(tensor_to_shard.items())},
+    }
+    (output_dir / "model.safetensors.index.json").write_text(
+        json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    on_log(f"Repacked {len(tensor_to_shard)} Qwen3 tensors into HF layout ({len(shard_paths)} shard(s)).")
+    return {"tensors": len(tensor_to_shard), "shards": len(shard_paths)}
 
 
 def write_gemma4_metadata_pb(path: Path) -> None:
