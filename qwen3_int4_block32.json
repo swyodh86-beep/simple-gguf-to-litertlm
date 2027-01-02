@@ -1,0 +1,11 @@
+{
+  "_comment": "Blockwise int4, block 32, OCTAV clipping; embedding/lm_head int8. Verify schema against installed ai-edge-quantizer version before export; community Qwen3 cards report channelwise int4 collapses small models.",
+  "weight_quantization": {
+    "type": "int4",
+    "block_size": 32,
+    "clipping": "octav"
+  },
+  "embedding_quantization": {
+    "type": "int8"
+  }
+}
