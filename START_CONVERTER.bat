@@ -39,7 +39,7 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-if not exist ".venv\.deps_installed" (
+if not exist ".venv\.deps_installed_v2" (
     echo [*] Installing lightweight GGUF tools (one-time)...
     ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt
@@ -48,7 +48,7 @@ if not exist ".venv\.deps_installed" (
         pause
         exit /b 1
     )
-    echo ok> ".venv\.deps_installed"
+    echo ok> ".venv\.deps_installed_v2"
 )
 
 echo [*] Launching Simple Converter window...
