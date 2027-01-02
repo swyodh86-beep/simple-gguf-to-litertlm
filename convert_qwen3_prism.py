@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 from converter_core import convert_gguf_to_safetensors, repack_qwen3
@@ -23,6 +26,27 @@ GGUF_FILE = "prism-roleplay-2-mini-Q8_0.gguf"
 META_FILES = ["config.json", "tokenizer.json", "tokenizer_config.json",
               "vocab.json", "merges.txt", "special_tokens_map.json",
               "added_tokens.json", "chat_template.jinja", "generation_config.json"]
+
+
+class Heartbeat:
+    """Print 'still working' every 30s so long quiet stages never look hung."""
+    def __init__(self, stage: str):
+        self.stage = stage
+        self.start = time.time()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+    def _run(self):
+        while not self.stop.wait(30):
+            print(f"[heartbeat] still working: {self.stage} "
+                  f"({(time.time()-self.start)/60:.1f} min in)", flush=True)
+    def __enter__(self):
+        print(f"[stage] {self.stage}", flush=True)
+        self.thread.start()
+        return self
+    def __exit__(self, *exc):
+        self.stop.set()
+        print(f"[stage done] {self.stage} "
+              f"({(time.time()-self.start)/60:.1f} min)", flush=True)
 
 
 def download(work: Path) -> tuple[Path, Path]:
@@ -62,10 +86,17 @@ def main() -> None:
     args = ap.parse_args()
 
     args.work.mkdir(parents=True, exist_ok=True)
-    gguf, meta = download(args.work)
+    # Clear stale export temp dirs from earlier runs; they eat disk/RAM.
+    out = args.work / "litertlm"
+    if out.exists():
+        for tmp in out.glob("tmp*"):
+            shutil.rmtree(tmp, ignore_errors=True)
+    with Heartbeat("download GGUF + metadata"):
+        gguf, meta = download(args.work)
     unpacked = args.work / "unpacked"
-    convert_gguf_to_safetensors(gguf, unpacked, dtype="fp16",
-                                shard_size_gb=2.0, force=True)
+    with Heartbeat("dequantize GGUF to safetensors"):
+        convert_gguf_to_safetensors(gguf, unpacked, dtype="fp16",
+                                    shard_size_gb=0.5, force=True)
     # Prism's config.json carries MLX quantization_config; transformers
     # rejects it on load. Our weights are dequantized fp16, so strip it.
     cfg_path = meta / "config.json"
@@ -75,13 +106,14 @@ def main() -> None:
             cfg_path.write_text(json.dumps(cfg, indent=2))
             print("Stripped MLX quantization_config from config.json")
     hf_dir = args.work / "hf"
-    result = repack_qwen3(unpacked, meta, hf_dir, layers=36, tied_embeddings=True)
+    with Heartbeat("repack to HF Qwen3 layout"):
+        result = repack_qwen3(unpacked, meta, hf_dir, layers=36, tied_embeddings=True)
     print(json.dumps(result))
     if args.skip_export:
         print(f"HF model ready at {hf_dir}; export skipped.")
         return
-    out = args.work / "litertlm"
-    export_hf(hf_dir, out, args.quant, args.kv)
+    with Heartbeat("litert-torch export (loading weights can look stalled; heartbeat = alive)"):
+        export_hf(hf_dir, out, args.quant, args.kv)
     print(f"Done. Artifacts in {out}")
     print("Validate: litert-lm run --model_path <file>.litertlm --prompt 'Hello, who are you?'")
 
