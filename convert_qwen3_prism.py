@@ -67,7 +67,8 @@ def export_hf(hf_dir: Path, out_dir: Path, quant: str, kv: int) -> None:
     from litert_torch.generative.export_hf.export import export
     kwargs = dict(model=str(hf_dir), output_dir=str(out_dir),
                   cache_length=kv, trust_remote_code=True,
-                  externalize_embedder=True)
+                  externalize_embedder=True, prefill_lengths=[128],
+                  experimental_lightweight_conversion=True, use_v2=False)
     if quant == "int4":
         # Built-in blockwise int4 (block 32) recipe; custom JSON recipes
         # need a quant_config field our placeholder lacked.
@@ -125,8 +126,14 @@ def main() -> None:
     if args.skip_export:
         print(f"HF model ready at {hf_dir}; export skipped.")
         return
-    with Heartbeat("litert-torch export (loading weights can look stalled; heartbeat = alive)"):
-        export_hf(hf_dir, out, args.quant, args.kv)
+    # Export in a fresh subprocess: dequantize/repack leaves fragmented
+    # allocator memory that OOM-kills the export at the Run LiteRT stage.
+    print("[stage] export in fresh subprocess (RAM reclaim)", flush=True)
+    r = subprocess.run([sys.executable, __file__, "--work", str(args.work),
+                        "--quant", args.quant, "--kv", str(args.kv),
+                        "--export-only"])
+    if r.returncode:
+        raise SystemExit(f"export subprocess failed ({r.returncode})")
     print(f"Done. Artifacts in {out}")
     print("Validate: litert-lm run --model_path <file>.litertlm --prompt 'Hello, who are you?'")
 
