@@ -42,10 +42,12 @@ def export_hf(hf_dir: Path, out_dir: Path, quant: str, kv: int) -> None:
     small models; channelwise int4 (tool default) collapses them."""
     from litert_torch.generative.export_hf.export import export
     kwargs = dict(model=str(hf_dir), output_dir=str(out_dir),
-                  cache_length=kv, trust_remote_code=True)
+                  cache_length=kv, trust_remote_code=True,
+                  externalize_embedder=True)
     if quant == "int4":
-        recipe = Path(__file__).parent / "qwen3_int4_block32.json"
-        kwargs["quantization_recipe"] = str(recipe)
+        # Built-in blockwise int4 (block 32) recipe; custom JSON recipes
+        # need a quant_config field our placeholder lacked.
+        kwargs["quantization_recipe"] = "dynamic_wi4b32_afp32"
     elif quant == "int8":
         kwargs["quantization_recipe"] = "dynamic_int8"
     export(**kwargs)
