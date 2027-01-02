@@ -1,0 +1,58 @@
+name: Conversion report
+description: Report a model that converted successfully or failed to convert
+title: "[Conversion] "
+labels: ["conversion-report"]
+body:
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Converted successfully
+        - Conversion failed
+        - Converted, but the model does not run correctly
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Source model
+      description: Hugging Face repo ID or the exact GGUF filename
+      placeholder: owner/Gemma-4-E2B-model-GGUF
+    validations:
+      required: true
+  - type: input
+    id: quant
+    attributes:
+      label: GGUF quantization
+      placeholder: Q4_K_M, Q8_0, etc.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Conversion mode
+      options:
+        - Google Colab
+        - Windows GUI
+        - Command line
+    validations:
+      required: true
+  - type: dropdown
+    id: vision
+    attributes:
+      label: Vision / mmproj
+      options:
+        - Text-only
+        - Vision with mmproj
+        - Not sure
+  - type: input
+    id: device
+    attributes:
+      label: Device and app used to test the output
+      placeholder: Phone model, Android version, Handy AI / AI Edge Gallery version
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What happened? Include the last relevant log lines for failures, but remove tokens or private paths.
+    validations:
+      required: true
