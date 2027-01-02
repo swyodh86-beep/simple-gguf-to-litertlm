@@ -66,6 +66,14 @@ def main() -> None:
     unpacked = args.work / "unpacked"
     convert_gguf_to_safetensors(gguf, unpacked, dtype="fp16",
                                 shard_size_gb=2.0, force=True)
+    # Prism's config.json carries MLX quantization_config; transformers
+    # rejects it on load. Our weights are dequantized fp16, so strip it.
+    cfg_path = meta / "config.json"
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text())
+        if cfg.pop("quantization_config", None) is not None:
+            cfg_path.write_text(json.dumps(cfg, indent=2))
+            print("Stripped MLX quantization_config from config.json")
     hf_dir = args.work / "hf"
     result = repack_qwen3(unpacked, meta, hf_dir, layers=36, tied_embeddings=True)
     print(json.dumps(result))
